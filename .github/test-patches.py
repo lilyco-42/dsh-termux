@@ -38,6 +38,8 @@ session = find_block("await link(tmp, finalPath)")
 attachment = find_block("await link(temporary, target)")
 flock = find_block("android-flock-fallback")
 rename_import = find_block("added rename to")
+attachment_fsync = find_block("dsh-ancestor-fsync")
+attachment_link = find_block("dsh-link-fallback")
 
 errors = []
 
@@ -130,11 +132,54 @@ with tempfile.TemporaryDirectory() as td:
         errors.append("rename-import patch is not idempotent")
     check_node_syntax(p)
 
+    # --- attachment-local ancestor fsync tolerance -----------------------
+    p = root / "attachment-fsync.js"
+    p.write_text(
+        'async function syncDirectory(path) {\n'
+        '\tif (process.platform === "win32") return;\n'
+        '\tconst handle = await open(path, constants.O_RDONLY);\n'
+        '\ttry {\n\t\tawait handle.sync();\n\t} finally {\n\t\tawait handle.close();\n\t}\n}\n',
+        encoding="utf-8")
+    r = run_block(attachment_fsync, p)
+    if r.returncode != 0:
+        errors.append(f"ancestor-fsync patch crashed: {r.stderr.strip()}")
+    s = p.read_text(encoding="utf-8")
+    if "dsh-ancestor-fsync" not in s or "EACCES" not in s:
+        errors.append("ancestor-fsync patch did not tolerate unreadable ancestors")
+    after_first = s
+    run_block(attachment_fsync, p)
+    if p.read_text(encoding="utf-8") != after_first:
+        errors.append("ancestor-fsync patch is not idempotent")
+    check_node_syntax(p)
+
+    # --- attachment-local link() copy fallback ---------------------------
+    p = root / "attachment-link.js"
+    p.write_text(
+        'import { chmod, link, mkdir, open, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";\n'
+        'async function publishImmutableAlias(root, source, target, sha256) {\n\tawait link(source, target);\n}\n'
+        'async function publishStagedObject(root, target, staged) {\n\tawait link(staged.path, target);\n}\n',
+        encoding="utf-8")
+    r = run_block(attachment_link, p)
+    if r.returncode != 0:
+        errors.append(f"link-fallback patch crashed: {r.stderr.strip()}")
+    s = p.read_text(encoding="utf-8")
+    if "async function linkOrCopy(" not in s:
+        errors.append("link-fallback patch did not add the linkOrCopy helper")
+    if "await linkOrCopy(source, target);" not in s or "await linkOrCopy(staged.path, target);" not in s:
+        errors.append("link-fallback patch did not rewrite both link() call sites")
+    if not re.search(r'import \{[^}]*\bcopyFile\b[^}]*\} from "node:fs/promises"', s):
+        errors.append("link-fallback patch did not import copyFile")
+    after_first = s
+    run_block(attachment_link, p)
+    if p.read_text(encoding="utf-8") != after_first:
+        errors.append("link-fallback patch is not idempotent")
+    check_node_syntax(p)
+
 if errors:
     print("patch simulation FAILED:")
     for e in errors:
         print("  -", e)
     sys.exit(1)
 
-print(f"OK: {len(blocks)} embedded python blocks, 4 patch simulations passed "
+print(f"OK: {len(blocks)} embedded python blocks, 6 patch simulations passed "
       "(correctness + idempotency + JS syntax)")
