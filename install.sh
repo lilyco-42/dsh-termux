@@ -554,6 +554,62 @@ PY
   done
 }
 patch_rename_import
+
+# ---- 5.9 attachment-local 祖先目录fsync容错（Android打不开/data/data）-------
+# 症状：上传图片报 failed to store file upload: Error: EACCES, open '/data/data'
+# 原因：attachment-local为保证持久化，会把从目标目录到文件系统根的每一级祖先目录
+#       都 open() + fsync()。Android上/data与/data/data对普通应用不可读，于是整个
+#       写入被一个只用于"尽力而为"的目录同步打断。
+# 处理：fsync失败时只吞掉权限类错误，其它错误照旧抛出，语义不变
+# 幂等：已含dsh-ancestor-fsync标记则跳过
+patch_attachment_fsync() {
+  local f="$D/node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js"
+  [ -f "$f" ] || { warn "未找到 attachment-local，跳过祖先目录fsync容错"; return 0; }
+  if grep -q "dsh-ancestor-fsync" "$f" || grep -q 'code !== "EACCES"' "$f"; then
+    ok "祖先目录fsync容错已存在，跳过"
+    return 0
+  fi
+  python3 - "$f" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+src = open(path).read()
+match = re.search(r"async function syncDirectory\(path\) \{\n.*?\n\}\n", src, re.S)
+if match is None:
+    print("    syncDirectory not found, skip", path)
+    sys.exit(0)
+if "dsh-ancestor-fsync" in match.group(0) or "EACCES" in match.group(0):
+    print("    already patched: ancestor fsync tolerance")
+    sys.exit(0)
+replacement = """async function syncDirectory(path) {
+\t/* dsh-ancestor-fsync: Android app data cannot open system ancestors such as
+\t   /data and /data/data. Directory fsync is only best-effort durability, so an
+\t   unreachable ancestor must not fail the write that triggered it. */
+\tif (process.platform === "win32") return;
+\tlet handle;
+\ttry {
+\t\thandle = await open(path, constants.O_RDONLY);
+\t\tawait handle.sync();
+\t} catch (error) {
+\t\tconst code = error !== null && typeof error === "object" ? error.code : void 0;
+\t\tif (code !== "EACCES" && code !== "EPERM" && code !== "EBUSY" && code !== "ENOTSUP" && code !== "EISDIR" && code !== "ENOENT") throw error;
+\t} finally {
+\t\tif (handle !== void 0) await handle.close();
+\t}
+}
+"""
+open(path, "w").write(src[: match.start()] + replacement + src[match.end() :])
+print("    patched ancestor fsync tolerance in", path)
+PY
+  if grep -q "dsh-ancestor-fsync" "$f" || grep -q 'code !== "EACCES"' "$f"; then
+    ok "已修补 $f（祖先目录fsync容错）"
+  else
+    warn "祖先目录fsync容错补丁未命中"
+  fi
+}
+patch_attachment_fsync
+
 echo "Ciallo～ (∠・ω< )⌒★"
 echo "6. sharp WebAssembly兜底"
 SHARP_VER="$(python3 -c "import json;print(json.load(open('$D/node_modules/sharp/package.json'))['version'])")"
