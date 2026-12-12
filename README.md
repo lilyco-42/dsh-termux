@@ -119,6 +119,8 @@ So `node-addon-require-builtin/lib/index.js` becomes a shim where `requireBuilti
 
 **3. rename import.** The link-to-rename patch replaces the call but not always the import (some versions also import `lstat`, so the line stops matching), which shows up as `rename is not defined`. The installer now checks the import lists in `dsh-session-persistence-jsonl`, `dsh-attachment-local` and `dsh-fs-local` and adds `rename` where missing.
 
+**4. Attachment store writes.** Uploading an image failed twice on Android. The store fsyncs every ancestor directory up to `/` for durability, but `/data` and `/data/data` are unreadable by an app, so the first `open('/data/data')` raised `EACCES: permission denied, open '/data/data'` and aborted the whole upload. It also publishes immutable objects with `link()`, which app-private storage usually denies; only `EEXIST` was treated as recoverable, so `EACCES` destroyed the write. The installer now tolerates permission errors while syncing ancestors (other errors still throw) and falls back from `link()` to an exclusive durable copy in both publish paths. Replaced images and plain files upload again, confirmed on-device with both.
+
 All patches are idempotent and reapplied after re-running `install.sh` or reinstalling the package.
 
 ### Tested on
@@ -285,6 +287,16 @@ bash install.sh [--skip-upgrade] [--cn]
 
 验证：补后模块`import`加载正常（MODULE_OK）
 
+##### 上传图片失败（祖先目录EACCES与link被拒）
+
+现象：附件栏里的图片一直停在"重试上传"，发送时报错；接口返回`failed to store file upload: Error: EACCES: permission denied, open '/data/data'`，绕过后又变成`Unable to persist attachment.（ATTACHMENT_WRITE_FAILED）`
+
+原因：`attachment-local`为持久化会把目标目录到文件系统根的每一级祖先目录都`open()`+`fsync()`，而Android上`/data`与`/data/data`对普通应用不可读；它还用`link()`发布不可变对象，应用私有目录通常直接拒绝`link()`，代码只把`EEXIST`当作可恢复错误
+
+修复：祖先目录同步只吞权限类错误（EACCES/EPERM/EBUSY/ENOTSUP/EISDIR/ENOENT），其它错误照抛；`link()`遇到EACCES/EPERM/EXDEV/ENOTSUP/EMLINK时改用`COPYFILE_EXCL`独占复制并fsync，`EEXIST`仍是原来的完整性校验；两处发布点都覆盖，幂等
+
+验证：设备上普通文件与图片上传都返回`ok:true`，界面缩略图正常，不再出现"重试上传"
+
 #### 验证设备环境
 
 设备：REDMI K100 Pro Max，内部型号M098FE
@@ -420,6 +432,8 @@ internal/modules/esm/resolve
 **2. Запасной путь для flock.** Сохранение сессий блокирует файл сессии через `@deepseek-ai/node-addon-system`, а сборки под android там тоже нет: `flock.js` выбрасывает `ERR_FLOCK_UNSUPPORTED_PLATFORM` на всём, кроме linux и darwin. Запасной вариант — файл блокировки плюс проверка живости pid; если сессию держит другой процесс, по-прежнему выдаётся `EAGAIN`, так что обработка «сессия уже занята» сохраняется. Проверено на двух процессах: первый берёт блокировку, второй отклоняется.
 
 **3. Импорт rename.** Патч link-to-rename меняет вызов, но не всегда импорт (в некоторых версиях в строке есть ещё `lstat`, и она перестаёт совпадать) — отсюда `rename is not defined`. Теперь установщик проверяет импорты в `dsh-session-persistence-jsonl`, `dsh-attachment-local` и `dsh-fs-local` и добавляет `rename`, если его нет.
+
+**4. Запись вложений.** Загрузка изображений падала дважды. Хранилище вложений для надёжности делает fsync каждой родительской директории вплоть до `/`, но `/data` и `/data/data` недоступны приложению, поэтому первый же `open('/data/data')` возвращал `EACCES: permission denied, open '/data/data'` и обрывал загрузку. Кроме того, объекты публикуются через `link()`, а приватный каталог приложения обычно запрещает жёсткие ссылки; восстановимым считался только `EEXIST`, поэтому `EACCES` уничтожал запись. Теперь установщик игнорирует ошибки доступа при синхронизации предков (остальные ошибки по-прежнему пробрасываются), а `link()` при отказе заменяется эксклюзивным устойчивым копированием в обоих местах публикации. Загрузка файлов и картинок проверена на устройстве.
 
 Все патчи идемпотентны и применяются заново после `install.sh` или переустановки пакета.
 
