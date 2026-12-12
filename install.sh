@@ -610,6 +610,86 @@ PY
 }
 patch_attachment_fsync
 
+# ---- 5.10 attachment-local link()兜底（部分ROM禁link()系统调用）-------------
+# 症状：上传图片报 Unable to persist attachment.（ATTACHMENT_WRITE_FAILED）
+# 原因：attachment-local用link()发布不可变对象，Android应用数据目录经常直接拒绝
+#       link()，只把EEXIST当可恢复错误，于是EACCES会摧毁整次上传
+# 处理：link()因权限或跨挂载失败时改用独占复制，其它错误与EEXIST语义保持原样
+# 幂等：已含dsh-link-fallback标记或已有linkOrCopy则跳过
+patch_attachment_link_fallback() {
+  local f="$D/node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js"
+  [ -f "$f" ] || { warn "未找到 attachment-local，跳过link()兜底"; return 0; }
+  if grep -q "dsh-link-fallback" "$f" || grep -q "async function linkOrCopy(" "$f"; then
+    ok "link()兜底已存在，跳过"
+    return 0
+  fi
+  python3 - "$f" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+src = open(path).read()
+if "dsh-link-fallback" in src or "async function linkOrCopy(" in src:
+    print("    already patched: link() copy fallback")
+    sys.exit(0)
+helper = """/**
+ * dsh-link-fallback: publish `source` at the immutable alias `target`, preferring a
+ * hard link. Some Android ROMs deny link() with EACCES and a separate mount cannot
+ * be linked at all, so fall back to an exclusive durable copy instead.
+ */
+async function linkOrCopy(source, target) {
+\ttry {
+\t\tawait link(source, target);
+\t\treturn;
+\t} catch (error) {
+\t\tconst code = error !== null && typeof error === "object" ? error.code : void 0;
+\t\tif (code === "EEXIST") throw error;
+\t\tif (code !== "EACCES" && code !== "EPERM" && code !== "EXDEV" && code !== "ENOTSUP" && code !== "EMLINK") throw error;
+\t}
+\tawait copyFile(source, target, constants.COPYFILE_EXCL);
+\tconst handle = await open(target, constants.O_RDONLY);
+\ttry {
+\t\tawait handle.sync();
+\t} finally {
+\t\tawait handle.close();
+\t}
+}
+
+"""
+changed = False
+match = re.search(r'import \{([^}]*)\} from "node:fs/promises";', src)
+if match is not None and "copyFile" not in match.group(1):
+    src = (
+        src[: match.start()]
+        + "import {" + match.group(1).rstrip() + ', copyFile } from "node:fs/promises";'
+        + src[match.end() :]
+    )
+    changed = True
+for old, new in (
+    ("await link(source, target);", "await linkOrCopy(source, target);"),
+    ("await link(staged.path, target);", "await linkOrCopy(staged.path, target);"),
+):
+    if old in src:
+        src = src.replace(old, new, 1)
+        changed = True
+anchor = "async function publishImmutableAlias("
+if anchor in src and "async function linkOrCopy(" not in src:
+    src = src.replace(anchor, helper + anchor, 1)
+    changed = True
+if not changed:
+    print("    link() call sites not found, skip", path)
+    sys.exit(0)
+open(path, "w").write(src)
+print("    patched link() copy fallback in", path)
+PY
+  if grep -q "dsh-link-fallback" "$f" || grep -q "async function linkOrCopy(" "$f"; then
+    ok "已修补 $f（link()改用复制兜底）"
+  else
+    warn "link()兜底补丁未命中（遇到ATTACHMENT_WRITE_FAILED请发issue）"
+  fi
+}
+patch_attachment_link_fallback
+
 echo "Ciallo～ (∠・ω< )⌒★"
 echo "6. sharp WebAssembly兜底"
 SHARP_VER="$(python3 -c "import json;print(json.load(open('$D/node_modules/sharp/package.json'))['version'])")"
