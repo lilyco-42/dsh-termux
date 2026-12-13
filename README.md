@@ -87,7 +87,7 @@ DEEPSEEK_API_KEY=sk-... bash install.sh
 
 ## Fixes since 2026-11-25
 
-Three problems above still break the run. The fixes below were made from 2026-11-25 onward; everything above is left as it was.
+Five problems above still break the run. The fixes below were made from 2026-11-25 onward; everything above is left as it was.
 
 ### Why the upstream fix falls short
 
@@ -120,6 +120,7 @@ So `node-addon-require-builtin/lib/index.js` becomes a shim where `requireBuilti
 **3. rename import.** The link-to-rename patch replaces the call but not always the import (some versions also import `lstat`, so the line stops matching), which shows up as `rename is not defined`. The installer now checks the import lists in `dsh-session-persistence-jsonl`, `dsh-attachment-local` and `dsh-fs-local` and adds `rename` where missing.
 
 **4. Attachment store writes.** Uploading an image failed twice on Android. The store fsyncs every ancestor directory up to `/` for durability, but `/data` and `/data/data` are unreadable by an app, so the first `open('/data/data')` raised `EACCES: permission denied, open '/data/data'` and aborted the whole upload. It also publishes immutable objects with `link()`, which app-private storage usually denies; only `EEXIST` was treated as recoverable, so `EACCES` destroyed the write. The installer now tolerates permission errors while syncing ancestors (other errors still throw) and falls back from `link()` to an exclusive durable copy in both publish paths. Replaced images and plain files upload again, confirmed on-device with both.
+**5. ripgrep shim.** `glob`/`grep` failed with `ripgrep launch failed`: `@vscode/ripgrep` resolves its platform package by `process.platform`, no `@vscode/ripgrep-android-arm64` exists for Termux, and the rejection is cached for the whole process — a system `rg` is never used. The installer now adds that platform package and points `bin/rg` at the system `ripgrep` (installed with the base tools), marked `termux-rg-shim`.
 
 All patches are idempotent and reapplied after re-running `install.sh` or reinstalling the package.
 
@@ -207,11 +208,11 @@ DEEPSEEK_API_KEY=sk-... bash install.sh
 
 ### 自2026年11月25日起的修复
 
-上游的install.sh处理了七项，实测还有三处跑不起来。自2026年11月25日起在这之上追加以下修复，上面的原文一字未改。
+上游的install.sh处理了七项，实测还有五处跑不起来。自2026年11月25日起在这之上追加以下修复，上面的原文一字未改。
 
 #### 摘要
 
-基于[lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux)，追加`node-addon-require-builtin`的JS垫片、`flock`兜底、`rename`导入修复。
+基于[lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux)，追加`node-addon-require-builtin`的JS垫片、`flock`兜底、`rename`导入修复、附件上传修复、`ripgrep`平台包垫片。
 
 #### 修复依据的问题
 
@@ -296,6 +297,15 @@ bash install.sh [--skip-upgrade] [--cn]
 修复：祖先目录同步只吞权限类错误（EACCES/EPERM/EBUSY/ENOTSUP/EISDIR/ENOENT），其它错误照抛；`link()`遇到EACCES/EPERM/EXDEV/ENOTSUP/EMLINK时改用`COPYFILE_EXCL`独占复制并fsync，`EEXIST`仍是原来的完整性校验；两处发布点都覆盖，幂等
 
 验证：设备上普通文件与图片上传都返回`ok:true`，界面缩略图正常，不再出现"重试上传"
+##### ripgrep平台包缺失
+
+现象：`glob`/`grep`全部报`ripgrep launch failed`，文件搜索不可用
+
+原因：`@vscode/ripgrep`按`process.platform`解析平台包，Android/arm64没有`@vscode/ripgrep-android-arm64`这个可选依赖；解析失败的结果会被缓存到进程退出，所以即使装了系统`rg`也不会被使用
+
+修复：补一个`@vscode/ripgrep-android-arm64`平台包，把`bin/rg`指向系统`ripgrep`（步骤2已安装`ripgrep`），标记`termux-rg-shim`，幂等
+
+验证：`require('@vscode/ripgrep').rgPath`可解析，且该路径`--version`执行正常
 
 #### 验证设备环境
 
@@ -397,11 +407,11 @@ DEEPSEEK_API_KEY=sk-... bash install.sh
 
 ### Исправления с 25 ноября 2026 года
 
-Апстрим закрывает семь пунктов, но три по-прежнему ломают запуск. Исправления ниже сделаны с 25 ноября 2026 года; текст выше не тронут.
+Апстрим закрывает семь пунктов, но четыре по-прежнему ломают запуск. Исправления ниже сделаны с 25 ноября 2026 года; текст выше не тронут.
 
 #### Кратко
 
-Форк [lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux): чистый JS-шим для `node-addon-require-builtin`, запасной путь для `flock`, недостающий импорт `rename`.
+Форк [lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux): чистый JS-шим для `node-addon-require-builtin`, запасной путь для `flock`, недостающий импорт `rename`, исправление загрузки вложений, шим платформенного пакета `ripgrep`.
 
 #### Почему правки апстрима недостаточно
 
@@ -434,6 +444,7 @@ internal/modules/esm/resolve
 **3. Импорт rename.** Патч link-to-rename меняет вызов, но не всегда импорт (в некоторых версиях в строке есть ещё `lstat`, и она перестаёт совпадать) — отсюда `rename is not defined`. Теперь установщик проверяет импорты в `dsh-session-persistence-jsonl`, `dsh-attachment-local` и `dsh-fs-local` и добавляет `rename`, если его нет.
 
 **4. Запись вложений.** Загрузка изображений падала дважды. Хранилище вложений для надёжности делает fsync каждой родительской директории вплоть до `/`, но `/data` и `/data/data` недоступны приложению, поэтому первый же `open('/data/data')` возвращал `EACCES: permission denied, open '/data/data'` и обрывал загрузку. Кроме того, объекты публикуются через `link()`, а приватный каталог приложения обычно запрещает жёсткие ссылки; восстановимым считался только `EEXIST`, поэтому `EACCES` уничтожал запись. Теперь установщик игнорирует ошибки доступа при синхронизации предков (остальные ошибки по-прежнему пробрасываются), а `link()` при отказе заменяется эксклюзивным устойчивым копированием в обоих местах публикации. Загрузка файлов и картинок проверена на устройстве.
+**5. Шим для ripgrep.** `glob`/`grep` падали с `ripgrep launch failed`: `@vscode/ripgrep` ищет платформенный пакет по `process.platform`, пакета `@vscode/ripgrep-android-arm64` для Termux нет, а отказ кэшируется на весь процесс — системный `rg` не используется. Установщик добавляет этот платформенный пакет и направляет `bin/rg` на системный `ripgrep` (ставится вместе с базовыми инструментами), с маркером `termux-rg-shim`.
 
 Все патчи идемпотентны и применяются заново после `install.sh` или переустановки пакета.
 

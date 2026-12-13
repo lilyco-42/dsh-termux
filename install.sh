@@ -13,6 +13,7 @@
 #   - sharp 无android-arm64预编译（@img/sharp-wasm32 WebAssembly 兜底）
 #   - HMR 插件硬要求--expose-internals（dsh 启动包装器）
 #   - node-addon-require-builtin无android-arm64预编译（--expose-internals + JS 垫片）
+#   - @vscode/ripgrep无android-arm64平台包，glob/grep报ripgrep launch failed（系统rg垫片）
 #
 # 用法： bash install.sh [--skip-upgrade] [--cn]
 #        --cn            使用 npmmirror 镜像源（大陆内推荐）
@@ -221,8 +222,8 @@ else
   warn "环境为最新状态～(=･ω･=)～已跳过pkg update/upgrade"
 fi
 
-log 2 9 "安装基础工具与编译工具链: git curl cmake clang make python binutils pkg-config libandroid-spawn termux-tools"
-run_monitored "安装编译工具链" pkg install -y git curl cmake clang make python binutils pkg-config libandroid-spawn termux-tools
+log 2 9 "安装基础工具与编译工具链: git curl cmake clang make python binutils pkg-config libandroid-spawn termux-tools ripgrep"
+run_monitored "安装编译工具链" pkg install -y git curl cmake clang make python binutils pkg-config libandroid-spawn termux-tools ripgrep
 
 echo "2. Node.js>=22.12（dsh依赖commander15的硬性要求）(˶ᵔ ᵕ ᵔ˶)"
 if ! command -v node >/dev/null 2>&1; then
@@ -706,6 +707,53 @@ PY
 }
 patch_attachment_link_fallback
 
+# ---- 5.11 ripgrep 平台包缺失兜底（glob/grep 文件搜索）(˶ᵔ ᵕ ᵔ˶)--------------
+# 症状：dsh 的 glob/grep 工具一律报 "ripgrep launch failed"
+# 原因：dsh-util-ripgrep 只解析打包的 @vscode/ripgrep，而它的平台包
+#       @vscode/ripgrep-android-arm64 由 postinstall 按 process.platform 下载，
+#       Termux/Android 上没有这个可选依赖；解析失败后 rejection 会被缓存到进程
+#       退出，于是系统里装了 rg 也不会被使用
+# 处理：补一个 android-arm64 平台包，把 bin/rg 指向系统 ripgrep；幂等标记
+#       termux-rg-shim，已存在则跳过
+patch_ripgrep_shim() {
+  local vscode="$D/node_modules/@vscode/ripgrep"
+  local platform="$D/node_modules/@vscode/ripgrep-android-arm64"
+  [ -d "$vscode" ] || { warn "未找到@vscode/ripgrep，跳过ripgrep兜底"; return 0; }
+  if ! command -v rg >/dev/null 2>&1; then
+    warn "未找到rg，先执行 pkg install -y ripgrep 再重跑本脚本"
+    return 0
+  fi
+  if grep -q "termux-rg-shim" "$platform/bin/rg" 2>/dev/null \
+    && grep -q "termux-rg-shim" "$vscode/bin/rg" 2>/dev/null; then
+    ok "ripgrep 兜底已存在"
+    return 0
+  fi
+  mkdir -p "$platform/bin" "$vscode/bin"
+  cat > "$platform/package.json" <<'PKG_EOF'
+{
+  "name": "@vscode/ripgrep-android-arm64",
+  "version": "1.0.0-termux",
+  "private": true,
+  "description": "termux-rg-shim: delegates to the distro ripgrep",
+  "files": ["bin/rg"]
+}
+PKG_EOF
+  cat > "$platform/bin/rg" <<RG_EOF
+#!${PREFIX}/bin/bash
+# termux-rg-shim: @vscode/ripgrep ships no android-arm64 binary; use system rg.
+exec "${PREFIX}/bin/rg" "\$@"
+RG_EOF
+  cp "$platform/bin/rg" "$vscode/bin/rg"
+  chmod 755 "$platform/bin/rg" "$vscode/bin/rg"
+  local resolved
+  resolved="$(node -e "process.stdout.write(require('$vscode').rgPath)" 2>/dev/null || true)"
+  if [ -n "$resolved" ] && "$resolved" --version >/dev/null 2>&1; then
+    ok "ripgrep 兜底生效（$resolved）"
+  else
+    warn "ripgrep 兜底写入后仍无法解析，请重跑安装脚本或发 issue"
+  fi
+}
+patch_ripgrep_shim
 echo "Ciallo～ (∠・ω< )⌒★"
 echo "6. sharp WebAssembly兜底"
 SHARP_VER="$(python3 -c "import json;print(json.load(open('$D/node_modules/sharp/package.json'))['version'])")"
