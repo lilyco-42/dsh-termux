@@ -19,9 +19,7 @@
 # 环境： Termux（F-Droid），Android11+，arm64/ armv7
 
 set -euo pipefail
-echo "Ciallo～ (∠・ω< )⌒★"
 
-echo "正在异常退出后的清理临时目录=w="
 SWDIR="$HOME/.dsh-termux-sw"
 trap 'rm -rf "$SWDIR"' EXIT
 
@@ -33,10 +31,22 @@ for arg in "$@"; do
   case "$arg" in
     --skip-upgrade) SKIP_UPGRADE=1 ;;
     --cn) CN_MODE=1 ;;
-    -h|--help) sed -n '1,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)
+      cat <<'USAGE'
+dsh-termux-installer — 在 Termux 上一键安装 DeepSeek Harness (@deepseek-ai/dsh)
+
+用法: bash install.sh [--skip-upgrade] [--cn]
+  --skip-upgrade  跳过 pkg update/upgrade
+  --cn            使用 npmmirror 镜像源（大陆内推荐）
+环境: Termux（F-Droid），Android 11+，arm64/armv7
+USAGE
+      exit 0 ;;
     *) echo "未知参数！(´｀;)? : $arg（可用 --skip-upgrade / --cn）"; exit 1 ;;
   esac
 done
+
+echo "Ciallo～ (∠・ω< )⌒★"
+echo "正在异常退出后的清理临时目录=w="
 
 log()  {
   if [ $# -ge 3 ]; then
