@@ -638,7 +638,7 @@ if command -v termux-setup-storage >/dev/null 2>&1; then
   termux-setup-storage || warn "termux-setup-storage 未完成，请手动授权后重跑本脚本"
 fi
 
-WORKSPACE="${DSH_WORKSPACE:-$HOME/storage/shared}"
+WORKSPACE="${DSH_WORKSPACE-$HOME/storage/shared}"
 if [ -n "$WORKSPACE" ]; then
   if [ -d "$WORKSPACE" ]; then
     mkdir -p "$HOME/.dsh/profiles/web"
