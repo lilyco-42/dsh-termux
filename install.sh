@@ -19,9 +19,7 @@
 # 环境： Termux（F-Droid），Android11+，arm64/ armv7
 
 set -euo pipefail
-echo "Ciallo～ (∠・ω< )⌒★"
 
-echo "正在异常退出后的清理临时目录=w="
 SWDIR="$HOME/.dsh-termux-sw"
 trap 'rm -rf "$SWDIR"' EXIT
 
@@ -33,10 +31,22 @@ for arg in "$@"; do
   case "$arg" in
     --skip-upgrade) SKIP_UPGRADE=1 ;;
     --cn) CN_MODE=1 ;;
-    -h|--help) sed -n '1,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)
+      cat <<'USAGE'
+dsh-termux-installer — 在 Termux 上一键安装 DeepSeek Harness (@deepseek-ai/dsh)
+
+用法: bash install.sh [--skip-upgrade] [--cn]
+  --skip-upgrade  跳过 pkg update/upgrade
+  --cn            使用 npmmirror 镜像源（大陆内推荐）
+环境: Termux（F-Droid），Android 11+，arm64/armv7
+USAGE
+      exit 0 ;;
     *) echo "未知参数！(´｀;)? : $arg（可用 --skip-upgrade / --cn）"; exit 1 ;;
   esac
 done
+
+echo "Ciallo～ (∠・ω< )⌒★"
+echo "正在异常退出后的清理临时目录=w="
 
 log()  {
   if [ $# -ge 3 ]; then
@@ -165,8 +175,9 @@ run_monitored() {
   logf="$(mktemp "$SWDIR/dsh-mon.XXXXXX" 2>/dev/null)" || logf="$SWDIR/dsh-mon.$$.$mon_seq"
   : > "$logf" 2>/dev/null || true
   monitor_start "$phase" "$logf"
-  "$@" >>"$logf" 2>&1
-  rc=$?
+  # `set -e` aborts before the report below when `"$@"` fails untested.
+  local rc=0
+  "$@" >>"$logf" 2>&1 || rc=$?
   monitor_stop
   if [ "$rc" -ne 0 ]; then
     warn "「$phase」失败（退出码 $rc），最后20行输出TwT"
@@ -264,6 +275,11 @@ patch_common_gypi() {
   for f in "$HOME"/.cache/node-gyp/*/include/node/common.gypi; do
     [ -f "$f" ] || continue
     if grep -q "android_ndk_path%'" "$f"; then
+      patched=1
+      continue
+    fi
+    if ! grep -q "'variables': {" "$f"; then
+      warn "未找到 'variables' 段，跳过 $f（Node头文件布局可能已变化）"
       patched=1
       continue
     fi
@@ -768,7 +784,7 @@ if command -v termux-setup-storage >/dev/null 2>&1; then
   termux-setup-storage || warn "termux-setup-storage 未完成，请手动授权后重跑本脚本"
 fi
 
-WORKSPACE="${DSH_WORKSPACE:-$HOME/storage/shared}"
+WORKSPACE="${DSH_WORKSPACE-$HOME/storage/shared}"
 if [ -n "$WORKSPACE" ]; then
   if [ -d "$WORKSPACE" ]; then
     mkdir -p "$HOME/.dsh/profiles/web"
