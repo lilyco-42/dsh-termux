@@ -268,6 +268,11 @@ patch_common_gypi() {
       patched=1
       continue
     fi
+    if ! grep -q "'variables': {" "$f"; then
+      warn "未找到 'variables' 段，跳过 $f（Node头文件布局可能已变化）"
+      patched=1
+      continue
+    fi
     python3 - "$f" <<'PY'
 import sys
 p = sys.argv[1]
