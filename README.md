@@ -87,7 +87,7 @@ DEEPSEEK_API_KEY=sk-... bash install.sh
 
 ## Fixes since 2026-11-25
 
-Three problems above still break the run. The fixes below were made from 2026-11-25 onward; everything above is left as it was.
+Four problems above still break the run. The fixes below were made from 2026-11-25 onward; everything above is left as it was.
 
 ### Why the upstream fix falls short
 
@@ -118,6 +118,8 @@ So `node-addon-require-builtin/lib/index.js` becomes a shim where `requireBuilti
 **2. flock fallback.** Session persistence locks the session file through `@deepseek-ai/node-addon-system`, which has no android build either; `flock.js` throws `ERR_FLOCK_UNSUPPORTED_PLATFORM` off linux/darwin. The fallback uses a lock file plus a pid liveness check and still raises `EAGAIN` when another process owns the session, so the "already owned" path keeps working. Checked with two processes: the first locks, the second is rejected.
 
 **3. rename import.** The link-to-rename patch replaces the call but not always the import (some versions also import `lstat`, so the line stops matching), which shows up as `rename is not defined`. The installer now checks the import lists in `dsh-session-persistence-jsonl`, `dsh-attachment-local` and `dsh-fs-local` and adds `rename` where missing.
+
+**4. ripgrep shim.** `glob`/`grep` failed with `ripgrep launch failed`: `@vscode/ripgrep` resolves its platform package by `process.platform`, no `@vscode/ripgrep-android-arm64` exists for Termux, and the rejection is cached for the whole process — a system `rg` is never used. The installer now adds that platform package and points `bin/rg` at the system `ripgrep` (installed with the base tools), marked `termux-rg-shim`.
 
 All patches are idempotent and reapplied after re-running `install.sh` or reinstalling the package.
 
@@ -205,11 +207,11 @@ DEEPSEEK_API_KEY=sk-... bash install.sh
 
 ### 自2026年11月25日起的修复
 
-上游的install.sh处理了七项，实测还有三处跑不起来。自2026年11月25日起在这之上追加以下修复，上面的原文一字未改。
+上游的install.sh处理了七项，实测还有四处跑不起来。自2026年11月25日起在这之上追加以下修复，上面的原文一字未改。
 
 #### 摘要
 
-基于[lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux)，追加`node-addon-require-builtin`的JS垫片、`flock`兜底、`rename`导入修复。
+基于[lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux)，追加`node-addon-require-builtin`的JS垫片、`flock`兜底、`rename`导入修复、`ripgrep`平台包垫片。
 
 #### 修复依据的问题
 
@@ -284,6 +286,16 @@ bash install.sh [--skip-upgrade] [--cn]
 修复：扫`dsh-session-persistence-jsonl`、`dsh-attachment-local`、`dsh-fs-local`三个包，出现`rename(`而import缺`rename`就补上，幂等
 
 验证：补后模块`import`加载正常（MODULE_OK）
+
+##### ripgrep平台包缺失
+
+现象：`glob`/`grep`全部报`ripgrep launch failed`，文件搜索不可用
+
+原因：`@vscode/ripgrep`按`process.platform`解析平台包，Android/arm64没有`@vscode/ripgrep-android-arm64`这个可选依赖；解析失败的结果会被缓存到进程退出，所以即使装了系统`rg`也不会被使用
+
+修复：补一个`@vscode/ripgrep-android-arm64`平台包，把`bin/rg`指向系统`ripgrep`（步骤2已安装`ripgrep`），标记`termux-rg-shim`，幂等
+
+验证：`require('@vscode/ripgrep').rgPath`可解析，且该路径`--version`执行正常
 
 #### 验证设备环境
 
@@ -385,11 +397,11 @@ DEEPSEEK_API_KEY=sk-... bash install.sh
 
 ### Исправления с 25 ноября 2026 года
 
-Апстрим закрывает семь пунктов, но три по-прежнему ломают запуск. Исправления ниже сделаны с 25 ноября 2026 года; текст выше не тронут.
+Апстрим закрывает семь пунктов, но четыре по-прежнему ломают запуск. Исправления ниже сделаны с 25 ноября 2026 года; текст выше не тронут.
 
 #### Кратко
 
-Форк [lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux): чистый JS-шим для `node-addon-require-builtin`, запасной путь для `flock`, недостающий импорт `rename`.
+Форк [lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux): чистый JS-шим для `node-addon-require-builtin`, запасной путь для `flock`, недостающий импорт `rename`, шим платформенного пакета `ripgrep`.
 
 #### Почему правки апстрима недостаточно
 
@@ -420,6 +432,8 @@ internal/modules/esm/resolve
 **2. Запасной путь для flock.** Сохранение сессий блокирует файл сессии через `@deepseek-ai/node-addon-system`, а сборки под android там тоже нет: `flock.js` выбрасывает `ERR_FLOCK_UNSUPPORTED_PLATFORM` на всём, кроме linux и darwin. Запасной вариант — файл блокировки плюс проверка живости pid; если сессию держит другой процесс, по-прежнему выдаётся `EAGAIN`, так что обработка «сессия уже занята» сохраняется. Проверено на двух процессах: первый берёт блокировку, второй отклоняется.
 
 **3. Импорт rename.** Патч link-to-rename меняет вызов, но не всегда импорт (в некоторых версиях в строке есть ещё `lstat`, и она перестаёт совпадать) — отсюда `rename is not defined`. Теперь установщик проверяет импорты в `dsh-session-persistence-jsonl`, `dsh-attachment-local` и `dsh-fs-local` и добавляет `rename`, если его нет.
+
+**4. Шим для ripgrep.** `glob`/`grep` падали с `ripgrep launch failed`: `@vscode/ripgrep` ищет платформенный пакет по `process.platform`, пакета `@vscode/ripgrep-android-arm64` для Termux нет, а отказ кэшируется на весь процесс — системный `rg` не используется. Установщик добавляет этот платформенный пакет и направляет `bin/rg` на системный `ripgrep` (ставится вместе с базовыми инструментами), с маркером `termux-rg-shim`.
 
 Все патчи идемпотентны и применяются заново после `install.sh` или переустановки пакета.
 
