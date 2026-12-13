@@ -165,8 +165,9 @@ run_monitored() {
   logf="$(mktemp "$SWDIR/dsh-mon.XXXXXX" 2>/dev/null)" || logf="$SWDIR/dsh-mon.$$.$mon_seq"
   : > "$logf" 2>/dev/null || true
   monitor_start "$phase" "$logf"
-  "$@" >>"$logf" 2>&1
-  rc=$?
+  # `set -e` aborts before the report below when `"$@"` fails untested.
+  local rc=0
+  "$@" >>"$logf" 2>&1 || rc=$?
   monitor_stop
   if [ "$rc" -ne 0 ]; then
     warn "「$phase」失败（退出码 $rc），最后20行输出TwT"
