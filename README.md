@@ -25,7 +25,7 @@ independent incompatibilities have to be fixed:
 | 4 | HMR service | `cordis-plugin-hmr` needs Node `--expose-internals`; `node-addon-require-builtin` has no android prebuild. | Rewrite the `dsh` shebang to `node --expose-internals`. |
 | 5 | `session-persistence-jsonl` | Publishes logs with a hard `link()`, forbidden on Android (`EACCES`). | Switch the atomic publish to `rename()`. |
 | 6 | `attachment-local` | Fsyncs every ancestor directory up to `/` for crash durability, but the `untrusted_app` SELinux domain cannot `open("/data/data")`; publishing also uses `link()`. | Tolerate unopenable ancestors and fall back to `rename()`. Without this, `read_image` cannot store an image. |
-| 7 | `fs-local` | The `write`/`edit` tools publish a **new** file with `link()` (no-replace semantics), which Android also refuses (`EACCES`). | Fall back to `rename()`; the guard still refuses to overwrite an existing file. Without this, every create-file write fails. |
+| 7 | `fs-local` / `util-file-operations` | The `write`/`edit` tools publish a **new** file with `link()` (no-replace semantics), which Android also refuses (`EACCES`). | Fall back to `rename()`; the guard still refuses to overwrite an existing file. Without this, every create-file write fails. |
 
 ## Install
 
@@ -58,16 +58,20 @@ web UI's Models page).
 - Termux (the script installs everything else via `pkg`).
 - Android 11 (API 30) or newer — required at runtime because `koffi` is built
   against API 30 (`statx`).
+- Node.js 24 or newer. DSH 0.3.0-rc.4 declares `engines.node = ^24.22.3 || >=26.13.1`;
+  the installer enforces the 24 baseline and warns after installation when the
+  exact range is not met. Termux currently ships Node 26.3.1, so expect that warning.
 
 ## What the script does
 
 1. Installs `nodejs`, `build-essential`, `clang`, `cmake`, `ninja`, `python`, `libvips`.
 2. Patches node-gyp's `create-config-gypi.js` (idempotent).
 3. Installs `@deepseek-ai/dsh` globally with `CFLAGS`/`CXXFLAGS` targeting `android30`.
-4. Builds `sharp` against the system `libvips`.
+4. Installs the WebAssembly fallbacks for `sharp` and `LibreOfficeKit`.
 5. Patches `session-persistence-jsonl` to use `rename()` instead of `link()`.
 6. Patches `attachment-local` (ancestor-fsync tolerance + `link()` fallback).
-7. Patches `fs-local` so new files are published without `link()`.
+7. Patches file publication (`fs-local` on older DSH, `util-file-operations` on
+   0.3.0+) so new files are published without `link()`.
 8. Rewrites the `dsh` shebang to `node --expose-internals`.
 9. Prompts you to paste your `DEEPSEEK_API_KEY` (input hidden), saves it to
    `~/.bashrc`, and exports it for the current shell. If you press Enter with
@@ -87,11 +91,11 @@ DEEPSEEK_API_KEY=sk-... bash install.sh
 
 ## Fixes since 2026-11-25
 
-Five problems above still break the run. The fixes below were made from 2026-11-25 onward; everything above is left as it was.
+Seven problems above still break the run. The fixes below were made from 2026-11-25 onward; everything above is left as it was.
 
 ### Why the upstream fix falls short
 
-`@deepseek-ai/dsh` (`0.2.2-rc.5` and `0.2.3-alpha.2`) depends on `node-addon-require-builtin@0.1.x`, which on Android/arm64 has no prebuilt `require_builtin.node` (its optionalDependencies cover only darwin, linux and win32) and whose JS fallback, `node-addon-native-custom-loader`, still calls `require()` on that missing binary. `dsh web` therefore dies at startup with:
+`@deepseek-ai/dsh` (`0.2.2-rc.5`, `0.2.3-alpha.2` and `0.3.0-rc.4`) depends on `node-addon-require-builtin@0.1.x`, which on Android/arm64 has no prebuilt `require_builtin.node` (its optionalDependencies cover only darwin, linux and win32) and whose JS fallback, `node-addon-native-custom-loader`, still calls `require()` on that missing binary. `dsh web` therefore dies at startup with:
 
 ```
 Cannot find module '.../node-addon-require-builtin/build/napi/napi-v9-android-arm64/require_builtin.node'
@@ -121,6 +125,10 @@ So `node-addon-require-builtin/lib/index.js` becomes a shim where `requireBuilti
 
 **4. Attachment store writes.** Uploading an image failed twice on Android. The store fsyncs every ancestor directory up to `/` for durability, but `/data` and `/data/data` are unreadable by an app, so the first `open('/data/data')` raised `EACCES: permission denied, open '/data/data'` and aborted the whole upload. It also publishes immutable objects with `link()`, which app-private storage usually denies; only `EEXIST` was treated as recoverable, so `EACCES` destroyed the write. The installer now tolerates permission errors while syncing ancestors (other errors still throw) and falls back from `link()` to an exclusive durable copy in both publish paths. Replaced images and plain files upload again, confirmed on-device with both.
 **5. ripgrep shim.** `glob`/`grep` failed with `ripgrep launch failed`: `@vscode/ripgrep` resolves its platform package by `process.platform`, no `@vscode/ripgrep-android-arm64` exists for Termux, and the rejection is cached for the whole process — a system `rg` is never used. The installer now adds that platform package and points `bin/rg` at the system `ripgrep` (installed with the base tools), marked `termux-rg-shim`.
+
+**6. File publication on DSH 0.3.0+.** DSH 0.3.0 moved file publication into `dsh-util-file-operations`. Its `createIfAbsent` path still uses `link()` so a file that appeared concurrently cannot be replaced. Android app-private storage rejects `link()` with `EACCES`, so `write`/`edit` could not create a new file (`FS_IO_ERROR: cannot write ...: EACCES: permission denied, link ...`). The installer now checks that the destination is absent on Android and falls back to `rename()`; `EEXIST` and other failures keep the original `guardedCreateFailure` path. The copy inside `dsh-exec-host`'s daemon is patched the same way.
+
+**7. LibreOfficeKit WASM engine.** `@deepseek-ai/libreoffice-kit` 0.2.5 no longer lists `@deepseek-ai/libreoffice-kit-wasm` as an optional dependency, and Android has no native engine package, so document tools had no engine. The installer reads the required WASM version from the installed kit (`ENGINE_VERSIONS.wasm`) and installs the matching `@deepseek-ai/libreoffice-kit-wasm` into DSH.
 
 All patches are idempotent and reapplied after re-running `install.sh` or reinstalling the package.
 
@@ -154,7 +162,7 @@ REDMI K100 Pro Max (M098FE), Android 17 / HyperOS OS4.0.5.0.XGNCNXM, kernel 6.12
 | 4 | HMR服务 | `cordis-plugin-hmr`需要Node的`--expose-internals`；`node-addon-require-builtin`没有android预编译 | 把`dsh`的shebang改成`node --expose-internals` |
 | 5 | `session-persistence-jsonl` | 发布日志用硬链接`link()`，Android禁止（`EACCES`） | 原子发布改成`rename()` |
 | 6 | `attachment-local` | 为崩溃一致性逐级fsync到`/`，但`untrusted_app`域打不开`/data/data`；发布也用`link()` | 容忍打不开的父目录，发布退回`rename()`。缺这步`read_image`存不了图 |
-| 7 | `fs-local` | `write`/`edit`用`link()`发布**新**文件（不覆盖语义），Android同样拒绝（`EACCES`） | 退回`rename()`，外层判断依旧拒绝覆盖已有文件。缺这步所有新建文件的写入都失败 |
+| 7 | `fs-local` / `util-file-operations` | `write`/`edit`用`link()`发布**新**文件（不覆盖语义），Android同样拒绝（`EACCES`） | 退回`rename()`，外层判断依旧拒绝覆盖已有文件。缺这步所有新建文件的写入都失败 |
 
 ### 安装
 
@@ -185,16 +193,17 @@ dsh --profile headless "hello"   # 跑一个任务，打印结果后退出
 
 - Termux（其余依赖由脚本用`pkg`装）
 - Android 11（API 30）及以上——运行时要求，因为`koffi`是对着API 30编译的（`statx`）
+- Node.js 24及以上。DSH 0.3.0-rc.4 声明`engines.node = ^24.22.3 || >=26.13.1`；脚本要求至少24，并会在安装后当前 Node 不满足该范围时给出警告。Termux 当前的`nodejs`是26.3.1，通常会看到这条警告。
 
 ### 脚本做了什么
 
 1. 安装`nodejs`、`build-essential`、`clang`、`cmake`、`ninja`、`python`、`libvips`
 2. 改node-gyp的`create-config-gypi.js`（幂等）
 3. 用指向`android30`的`CFLAGS`/`CXXFLAGS`全局安装`@deepseek-ai/dsh`
-4. 对着系统`libvips`编译`sharp`
+4. 安装`sharp`与`LibreOfficeKit`的WebAssembly兜底
 5. 把`session-persistence-jsonl`的`link()`改成`rename()`
 6. 修`attachment-local`（容忍父目录fsync失败+`link()`兜底）
-7. 修`fs-local`，新文件不用`link()`发布
+7. 修文件发布逻辑（旧版`fs-local`、0.3.0+ 的`util-file-operations`），新文件不用`link()`发布
 8. 把`dsh`的shebang改成`node --expose-internals`
 9. 提示粘贴`DEEPSEEK_API_KEY`（输入隐藏），写进`~/.bashrc`并导出到当前shell；直接回车则回退为扫描已有Key（环境变量、dsh凭据库、shell rc文件）
 
@@ -208,15 +217,15 @@ DEEPSEEK_API_KEY=sk-... bash install.sh
 
 ### 自2026年11月25日起的修复
 
-上游的install.sh处理了七项，实测还有五处跑不起来。自2026年11月25日起在这之上追加以下修复，上面的原文一字未改。
+上游的install.sh处理了七项，实测还有七处跑不起来。自2026年11月25日起在这之上追加以下修复，上面的原文一字未改。
 
 #### 摘要
 
-基于[lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux)，追加`node-addon-require-builtin`的JS垫片、`flock`兜底、`rename`导入修复、附件上传修复、`ripgrep`平台包垫片。
+基于[lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux)，追加`node-addon-require-builtin`的JS垫片、`flock`兜底、`rename`导入修复、附件上传修复、`ripgrep`平台包垫片、`dsh-util-file-operations`的link兜底与`LibreOfficeKit`的WASM引擎。
 
 #### 修复依据的问题
 
-`@deepseek-ai/dsh`（`0.2.2-rc.5`及`0.2.3-alpha.2`）
+`@deepseek-ai/dsh`（`0.2.2-rc.5`、`0.2.3-alpha.2` 及 `0.3.0-rc.4`）
 
 依赖`node-addon-require-builtin@0.1.x`
 
@@ -307,6 +316,26 @@ bash install.sh [--skip-upgrade] [--cn]
 
 验证：`require('@vscode/ripgrep').rgPath`可解析，且该路径`--version`执行正常
 
+##### 新建文件失败（0.3.0+ 的 util-file-operations）
+
+现象：`write`/`edit` 新建文件报 `FS_IO_ERROR: cannot write ...: EACCES: permission denied, link ...`
+
+原因：DSH 0.3.0 把文件发布逻辑从 `dsh-fs-local` 移到 `dsh-util-file-operations`；`createIfAbsent` 为了不覆盖并发文件仍先 `link()`，Android 应用私有目录拒绝 `link()`
+
+修复：Android 上 `link()` 遇到权限/跨挂载错误时，确认目标不存在后改用 `rename()`；`EEXIST` 与其它错误仍走原来的 `guardedCreateFailure`。`dsh-exec-host` 的 daemon 里同一份代码一起补，幂等
+
+验证：`fileOperation` 以 `createIfAbsent` 写新文件成功，第二次同路径写入被 `FS_NOT_OBSERVED` 拒绝
+
+##### LibreOfficeKit WASM 引擎缺失
+
+现象：Office 文档工具没有可用引擎
+
+原因：`@deepseek-ai/libreoffice-kit` 0.2.5 不再把 `@deepseek-ai/libreoffice-kit-wasm` 列为可选依赖，Android 也没有原生引擎包
+
+修复：从已安装的 kit 读取 `ENGINE_VERSIONS.wasm`，安装同版本的 `@deepseek-ai/libreoffice-kit-wasm` 到 DSH，幂等
+
+验证：`discoverRuntime()` 返回 WASM 引擎
+
 #### 验证设备环境
 
 设备：REDMI K100 Pro Max，内部型号M098FE
@@ -353,7 +382,7 @@ root环境：Magisk Alpha 31100（脚本本身无需root）
 | 4 | Служба HMR | `cordis-plugin-hmr` нужен флаг Node `--expose-internals`; у `node-addon-require-builtin` нет сборки под android | Правка shebang `dsh` на `node --expose-internals` |
 | 5 | `session-persistence-jsonl` | Публикует логи жёсткой ссылкой `link()`, а Android её запрещает (`EACCES`) | Атомарная публикация заменена на `rename()` |
 | 6 | `attachment-local` | Ради сохранности при сбое делает fsync каждого родительского каталога вплоть до `/`, но домен `untrusted_app` не может открыть `/data/data`; публикация тоже через `link()` | Каталоги, которые не открываются, пропускаются, публикация откатывается на `rename()`. Без этого `read_image` не сохранит картинку |
-| 7 | `fs-local` | Инструменты `write`/`edit` публикуют **новый** файл через `link()` (семантика «не перезаписывать»), Android это тоже запрещает (`EACCES`) | Откат на `rename()`; проверка вокруг по-прежнему не даёт перезаписать существующий файл. Без этого не работает ни одна запись нового файла |
+| 7 | `fs-local` / `util-file-operations` | Инструменты `write`/`edit` публикуют **новый** файл через `link()` (семантика «не перезаписывать»), Android это тоже запрещает (`EACCES`) | Откат на `rename()`; проверка вокруг по-прежнему не даёт перезаписать существующий файл. Без этого не работает ни одна запись нового файла |
 
 ### Установка
 
@@ -384,16 +413,17 @@ dsh --profile headless "hello"   # одна задача, печатает ре�
 
 - Termux (остальное скрипт ставит сам через `pkg`).
 - Android 11 (API 30) или новее — требование времени выполнения, потому что `koffi` собирается под API 30 (`statx`).
+- Node.js 24 или новее. DSH 0.3.0-rc.4 объявляет `engines.node = ^24.22.3 || >=26.13.1`; установщик требует базовый 24 и после установки предупреждает, если точный диапазон не выполняется. В текущем Termux пакет `nodejs` — 26.3.1, поэтому предупреждение ожидаемо.
 
 ### Что делает скрипт
 
 1. Ставит `nodejs`, `build-essential`, `clang`, `cmake`, `ninja`, `python`, `libvips`.
 2. Патчит `create-config-gypi.js` в node-gyp (идемпотентно).
 3. Глобально ставит `@deepseek-ai/dsh` с `CFLAGS`/`CXXFLAGS` под `android30`.
-4. Собирает `sharp` под системный `libvips`.
+4. Ставит WebAssembly-фолбэк для `sharp` и `LibreOfficeKit`.
 5. Меняет `link()` на `rename()` в `session-persistence-jsonl`.
 6. Патчит `attachment-local` (терпимость к fsync родительских каталогов + откат на `link()`).
-7. Патчит `fs-local`, чтобы новые файлы публиковались без `link()`.
+7. Патчит публикацию файлов (`fs-local` в старых версиях, `util-file-operations` в 0.3.0+), чтобы новые файлы публиковались без `link()`.
 8. Правит shebang `dsh` на `node --expose-internals`.
 9. Предлагает вставить `DEEPSEEK_API_KEY` (ввод скрыт), сохраняет в `~/.bashrc` и экспортирует в текущую оболочку. Если нажать Enter без ввода, скрипт ищет уже существующий ключ (переменная окружения, хранилище учётных данных dsh, rc-файлы оболочки).
 
@@ -407,15 +437,15 @@ DEEPSEEK_API_KEY=sk-... bash install.sh
 
 ### Исправления с 25 ноября 2026 года
 
-Апстрим закрывает семь пунктов, но четыре по-прежнему ломают запуск. Исправления ниже сделаны с 25 ноября 2026 года; текст выше не тронут.
+Апстрим закрывает семь пунктов, но семь по-прежнему ломают запуск. Исправления ниже сделаны с 25 ноября 2026 года; текст выше не тронут.
 
 #### Кратко
 
-Форк [lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux): чистый JS-шим для `node-addon-require-builtin`, запасной путь для `flock`, недостающий импорт `rename`, исправление загрузки вложений, шим платформенного пакета `ripgrep`.
+Форк [lilyco-42/dsh-termux](https://github.com/lilyco-42/dsh-termux): чистый JS-шим для `node-addon-require-builtin`, запасной путь для `flock`, недостающий импорт `rename`, исправление загрузки вложений, шим платформенного пакета `ripgrep`, исправление публикации новых файлов в `dsh-util-file-operations` и WASM-движок `LibreOfficeKit`.
 
 #### Почему правки апстрима недостаточно
 
-`@deepseek-ai/dsh` (`0.2.2-rc.5` и `0.2.3-alpha.2`) зависит от `node-addon-require-builtin@0.1.x`. Под Android/arm64 у пакета нет готового `require_builtin.node` (optionalDependencies покрывают только darwin, linux и win32), а его JS-запасной путь `node-addon-native-custom-loader` всё равно вызывает `require()` на отсутствующем бинарнике. Поэтому `dsh web` падает при старте:
+`@deepseek-ai/dsh` (`0.2.2-rc.5`, `0.2.3-alpha.2` и `0.3.0-rc.4`) зависит от `node-addon-require-builtin@0.1.x`. Под Android/arm64 у пакета нет готового `require_builtin.node` (optionalDependencies покрывают только darwin, linux и win32), а его JS-запасной путь `node-addon-native-custom-loader` всё равно вызывает `require()` на отсутствующем бинарнике. Поэтому `dsh web` падает при старте:
 
 ```
 Cannot find module '.../node-addon-require-builtin/build/napi/napi-v9-android-arm64/require_builtin.node'
@@ -445,6 +475,10 @@ internal/modules/esm/resolve
 
 **4. Запись вложений.** Загрузка изображений падала дважды. Хранилище вложений для надёжности делает fsync каждой родительской директории вплоть до `/`, но `/data` и `/data/data` недоступны приложению, поэтому первый же `open('/data/data')` возвращал `EACCES: permission denied, open '/data/data'` и обрывал загрузку. Кроме того, объекты публикуются через `link()`, а приватный каталог приложения обычно запрещает жёсткие ссылки; восстановимым считался только `EEXIST`, поэтому `EACCES` уничтожал запись. Теперь установщик игнорирует ошибки доступа при синхронизации предков (остальные ошибки по-прежнему пробрасываются), а `link()` при отказе заменяется эксклюзивным устойчивым копированием в обоих местах публикации. Загрузка файлов и картинок проверена на устройстве.
 **5. Шим для ripgrep.** `glob`/`grep` падали с `ripgrep launch failed`: `@vscode/ripgrep` ищет платформенный пакет по `process.platform`, пакета `@vscode/ripgrep-android-arm64` для Termux нет, а отказ кэшируется на весь процесс — системный `rg` не используется. Установщик добавляет этот платформенный пакет и направляет `bin/rg` на системный `ripgrep` (ставится вместе с базовыми инструментами), с маркером `termux-rg-shim`.
+
+**6. Публикация новых файлов в DSH 0.3.0+.** В 0.3.0 публикация файлов переехала в `dsh-util-file-operations`. Путь `createIfAbsent` по-прежнему использует `link()`, чтобы не заменить файл, который успел появиться; приватный каталог Android отклоняет `link()` с `EACCES`, поэтому `write`/`edit` не могли создать новый файл. Теперь установщик на Android проверяет отсутствие цели и откатывается на `rename()`; `EEXIST` и остальные ошибки по-прежнему идут через `guardedCreateFailure`. Копия в daemon `dsh-exec-host` патчится так же.
+
+**7. WASM-движок LibreOfficeKit.** `@deepseek-ai/libreoffice-kit` 0.2.5 больше не перечисляет `@deepseek-ai/libreoffice-kit-wasm` в optionalDependencies, а нативной сборки под Android нет, поэтому у документных инструментов не было движка. Установщик читает нужную версию из установленного kit (`ENGINE_VERSIONS.wasm`) и ставит соответствующий `@deepseek-ai/libreoffice-kit-wasm` в DSH.
 
 Все патчи идемпотентны и применяются заново после `install.sh` или переустановки пакета.
 
