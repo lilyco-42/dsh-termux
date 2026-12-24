@@ -40,6 +40,7 @@ flock = find_block("android-flock-fallback")
 rename_import = find_block("added rename to")
 attachment_fsync = find_block("dsh-ancestor-fsync")
 attachment_link = find_block("dsh-link-fallback")
+file_operations = find_block("dsh-create-link-fallback")
 
 errors = []
 
@@ -175,11 +176,44 @@ with tempfile.TemporaryDirectory() as td:
         errors.append("link-fallback patch is not idempotent")
     check_node_syntax(p)
 
+    # --- dsh-util-file-operations createIfAbsent link fallback ----------
+    p = root / "file-operations.js"
+    p.write_text(
+        'async function fileOperation(request, env) {\n'
+        '\t/**\n'
+        '\t* Atomically publish `content` at `path`.\n'
+        '\t*/\n'
+        '\tconst publish = async (path, display, content, mode, options = {}) => {\n'
+        '\t\t\tif (options.createIfAbsent === true) try {\n'
+        '\t\t\t\tawait (hooks.linkFile ?? fs.link)(tempPath, path);\n'
+        '\t\t\t} catch (error) {\n'
+        '\t\t\t\tawait guardedCreateFailure(error, path, display);\n'
+        '\t\t\t}\n'
+        '\t\t\telse if (platform === "win32") return;\n'
+        '\t};\n'
+        '}\n',
+        encoding="utf-8")
+    r = run_block(file_operations, p)
+    if r.returncode != 0:
+        errors.append(f"file-operations patch crashed: {r.stderr.strip()}")
+    s = p.read_text(encoding="utf-8")
+    if "dsh-create-link-fallback" not in s or "async function publishCreateIfAbsent(" not in s:
+        errors.append("file-operations patch did not add the createIfAbsent fallback helper")
+    if "if (options.createIfAbsent === true) await publishCreateIfAbsent(tempPath, path, display);" not in s:
+        errors.append("file-operations patch did not route createIfAbsent through the fallback")
+    if "if (options.createIfAbsent === true) try {" in s:
+        errors.append("file-operations patch left the original createIfAbsent link() block")
+    after_first = s
+    run_block(file_operations, p)
+    if p.read_text(encoding="utf-8") != after_first:
+        errors.append("file-operations patch is not idempotent")
+    check_node_syntax(p)
+
 if errors:
     print("patch simulation FAILED:")
     for e in errors:
         print("  -", e)
     sys.exit(1)
 
-print(f"OK: {len(blocks)} embedded python blocks, 6 patch simulations passed "
+print(f"OK: {len(blocks)} embedded python blocks, 7 patch simulations passed "
       "(correctness + idempotency + JS syntax)")

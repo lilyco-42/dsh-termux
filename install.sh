@@ -14,6 +14,8 @@
 #   - HMR 插件硬要求--expose-internals（dsh 启动包装器）
 #   - node-addon-require-builtin无android-arm64预编译（--expose-internals + JS 垫片）
 #   - @vscode/ripgrep无android-arm64平台包，glob/grep报ripgrep launch failed（系统rg垫片）
+#   - DSH 0.3.0+ 新建文件用 dsh-util-file-operations 的 link()（Android 拒绝），改为 rename() 兜底
+#   - DSH 0.3.0+ 不再自动安装 LibreOfficeKit WASM 引擎，脚本补装
 #
 # 用法： bash install.sh [--skip-upgrade] [--cn]
 #        --cn            使用 npmmirror 镜像源（大陆内推荐）
@@ -754,14 +756,112 @@ RG_EOF
   fi
 }
 patch_ripgrep_shim
+
+# ---- 5.12 新建文件 link() 兜底（DSH 0.3.0+ 的 dsh-util-file-operations）--------
+# 症状：write/edit 新建文件报 FS_IO_ERROR / EACCES: permission denied, link ...
+# 原因：DSH 0.3.0 把文件发布逻辑从 dsh-fs-local 移到了 dsh-util-file-operations；
+#       createIfAbsent 路径为了不覆盖并发文件先 link()，Android 应用目录拒绝 link()。
+# 处理：link() 因权限/跨挂载失败时，在确认目标不存在后改用 rename()；EEXIST 与其它错误
+#       仍走原来的 guardedCreateFailure。dsh-exec-host 的 daemon 里有一份同样的代码，一起补。
+# 幂等：已含 dsh-create-link-fallback 标记则跳过
+patch_file_operations_link_fallback() {
+  local f patched=0
+  for f in \
+    "$D/node_modules/@deepseek-ai/dsh-util-file-operations/lib/index.js" \
+    "$D/node_modules/@deepseek-ai/dsh-exec-host/lib/daemon.js"; do
+    [ -f "$f" ] || continue
+    if grep -q "dsh-create-link-fallback" "$f"; then
+      ok "新建文件 link() 兜底已存在: $f"
+      patched=1
+      continue
+    fi
+    python3 - "$f" <<'PY'
+import sys
+
+path = sys.argv[1]
+src = open(path).read()
+if "dsh-create-link-fallback" in src or "async function publishCreateIfAbsent(" in src:
+    print("    already patched: createIfAbsent link fallback")
+    sys.exit(0)
+helper = """\t/**
+\t * dsh-create-link-fallback: publish a new file, preferring link() for its
+\t * no-replace guarantee. Android app-private storage denies link(), so after
+\t * confirming the destination is absent, fall back to rename().
+\t */
+\tasync function publishCreateIfAbsent(tempPath, path, display) {
+\t\ttry {
+\t\t\tawait (hooks.linkFile ?? fs.link)(tempPath, path);
+\t\t\treturn;
+\t\t} catch (error) {
+\t\t\tconst code = codeOf(error);
+\t\t\tconst platform = hooks.platform ?? env.platform;
+\t\t\tif (platform !== "android" || !(code === "EACCES" || code === "EPERM" || code === "EXDEV" || code === "ENOTSUP" || code === "EMLINK")) {
+\t\t\t\tawait guardedCreateFailure(error, path, display);
+\t\t\t\treturn;
+\t\t\t}
+\t\t\tlet existing;
+\t\t\ttry {
+\t\t\t\texisting = await (hooks.inspectPublicationTarget ?? ((target) => fs.lstat(target, { bigint: true })))(path);
+\t\t\t} catch (metadataError) {
+\t\t\t\tif (!absent(metadataError)) throw fail("FS_IO_ERROR", `cannot write "${display}": ${messageOf(metadataError)}`, metadataError);
+\t\t\t}
+\t\t\tif (existing !== void 0) {
+\t\t\t\tawait guardedCreateFailure(error, path, display);
+\t\t\t\treturn;
+\t\t\t}
+\t\t\tawait fs.rename(tempPath, path);
+\t\t}
+\t}
+
+"""
+anchor = "\t/**\n\t* Atomically publish `content` at `path`."
+if anchor not in src:
+    print("    publish anchor not found, skip", path)
+    sys.exit(0)
+src = src.replace(anchor, helper + anchor, 1)
+old = """\t\t\tif (options.createIfAbsent === true) try {
+\t\t\t\tawait (hooks.linkFile ?? fs.link)(tempPath, path);
+\t\t\t} catch (error) {
+\t\t\t\tawait guardedCreateFailure(error, path, display);
+\t\t\t}
+"""
+new = "\t\t\tif (options.createIfAbsent === true) await publishCreateIfAbsent(tempPath, path, display);\n"
+if old not in src:
+    print("    createIfAbsent block not found, skip", path)
+    sys.exit(0)
+src = src.replace(old, new, 1)
+open(path, "w").write(src)
+print("    patched createIfAbsent link fallback in", path)
+PY
+    if grep -q "dsh-create-link-fallback" "$f"; then
+      ok "已修补 $f（新建文件 link() 兜底）"
+      patched=1
+    else
+      warn "新建文件 link() 兜底未命中: $f"
+    fi
+  done
+  [ "$patched" -eq 0 ] && warn "未找到 dsh-util-file-operations / dsh-exec-host，跳过新建文件 link() 兜底"
+  return 0
+}
+patch_file_operations_link_fallback
 echo "Ciallo～ (∠・ω< )⌒★"
-echo "6. sharp WebAssembly兜底"
+echo "6. WebAssembly 兜底（sharp / LibreOfficeKit）"
 SHARP_VER="$(python3 -c "import json;print(json.load(open('$D/node_modules/sharp/package.json'))['version'])")"
 if [ -z "$SHARP_VER" ]; then
   fail "读取sharp版本失败（$D/node_modules/sharp/package.json 不存在？）"
   exit 1
 fi
-log 6 9 "安装 sharp@$SHARP_VER 的 WebAssembly 兜底"
+OFFICE_KIT="$D/node_modules/@deepseek-ai/libreoffice-kit"
+OFFICE_WASM_VER=""
+if [ -d "$OFFICE_KIT" ]; then
+  OFFICE_WASM_VER="$(cd "$D" && node --input-type=module -e "import('@deepseek-ai/libreoffice-kit').then(m => process.stdout.write(String(m.ENGINE_VERSIONS?.wasm ?? '')))" 2>/dev/null || true)"
+  if [ -z "$OFFICE_WASM_VER" ]; then
+    OFFICE_WASM_VER="$(grep -oE 'wasm: "[^"]+"' "$OFFICE_KIT/lib/index.js" 2>/dev/null | head -n 1 | cut -d'"' -f2 || true)"
+  fi
+fi
+WASM_LABEL="sharp@$SHARP_VER"
+if [ -n "$OFFICE_WASM_VER" ]; then WASM_LABEL="$WASM_LABEL + LibreOfficeKit@$OFFICE_WASM_VER"; fi
+log 6 9 "安装 WebAssembly 兜底：$WASM_LABEL"
 
 # 注意！@img/sharp-wasm32包内没有名为sharp.node的文件，顶层"./sharp.node"是
 # exports映射到index.cjs的虚拟入口，真实产物是lib/sharp-wasm32-<ver>.node.{js,wasm}，
@@ -800,6 +900,45 @@ else
     exit 1
   fi
   ok "sharp wasm兜底已就位"
+fi
+
+if [ -d "$OFFICE_KIT" ]; then
+  if [ -z "$OFFICE_WASM_VER" ]; then
+    warn "无法确定 libreoffice-kit 需要的 WASM 引擎版本，跳过 LibreOfficeKit WASM 兜底"
+  elif [ -f "$D/node_modules/@deepseek-ai/libreoffice-kit-wasm/package.json" ] \
+    && [ "$(node -p "require('$D/node_modules/@deepseek-ai/libreoffice-kit-wasm/package.json').version" 2>/dev/null || true)" = "$OFFICE_WASM_VER" ] \
+    && [ -f "$D/node_modules/@deepseek-ai/libreoffice-kit-wasm/assets/manifest.json" ]; then
+    ok "LibreOfficeKit WASM@$OFFICE_WASM_VER 已存在，skip"
+  else
+    rm -rf "$SWDIR"
+    mkdir -p "$SWDIR"
+    cd "$SWDIR" || { fail "无法进入 $SWDIR"; exit 1; }
+    npm init -y >/dev/null 2>&1 || true
+    log "下载@deepseek-ai/libreoffice-kit-wasm@$OFFICE_WASM_VER ..."
+    if ! run_monitored "npm下载libreoffice-wasm" npm install --no-save --no-audit --no-fund "@deepseek-ai/libreoffice-kit-wasm@$OFFICE_WASM_VER"; then
+      warn "官方源安装失败，改用npmmirror重试"
+      if ! run_monitored "libreoffice-wasm镜像" npm install --no-save --no-audit --no-fund --registry=https://registry.npmmirror.com "@deepseek-ai/libreoffice-kit-wasm@$OFFICE_WASM_VER"; then
+        fail "@deepseek-ai/libreoffice-kit-wasm下载/安装失败；Office 文档工具将不可用，请检查网络后重跑本脚本"
+        exit 1
+      fi
+    fi
+    if [ ! -f "node_modules/@deepseek-ai/libreoffice-kit-wasm/assets/manifest.json" ]; then
+      fail "LibreOfficeKit WASM 引擎安装结果异常（未找到 assets/manifest.json）"
+      exit 1
+    fi
+    rm -rf "$D/node_modules/@deepseek-ai/libreoffice-kit-wasm"
+    mkdir -p "$D/node_modules/@deepseek-ai"
+    cp -r "node_modules/@deepseek-ai/libreoffice-kit-wasm" "$D/node_modules/@deepseek-ai/"
+    cd "$HOME" || exit 1
+    rm -rf "$SWDIR"
+    if [ ! -f "$D/node_modules/@deepseek-ai/libreoffice-kit-wasm/assets/manifest.json" ]; then
+      fail "LibreOfficeKit WASM 引擎复制到 dsh 失败（未找到 assets/manifest.json）"
+      exit 1
+    fi
+    ok "LibreOfficeKit WASM@$OFFICE_WASM_VER 引擎已就位"
+  fi
+else
+  warn "未找到 @deepseek-ai/libreoffice-kit，跳过 LibreOfficeKit WASM 兜底"
 fi
 
 echo "Ciallo～ (∠・ω< )⌒★"
@@ -907,6 +1046,13 @@ if (cd "$D" && node --input-type=module -e "const s=(await import('sharp')).defa
 else
   fail "sharp无法加载"; FAIL=1
 fi
+if [ -d "$OFFICE_KIT" ]; then
+  if (cd "$D" && node --input-type=module -e "const m = await import('@deepseek-ai/libreoffice-kit'); if (typeof m.discoverRuntime === 'function') await m.discoverRuntime();" >/dev/null 2>&1); then
+    ok "LibreOfficeKit（WebAssembly 引擎可加载）"
+  else
+    fail "LibreOfficeKit WASM 引擎无法加载（Office 文档工具会失败）"; FAIL=1
+  fi
+fi
 if grep -q "js-fallback" "$D/node_modules/node-addon-require-builtin/lib/index.js" 2>/dev/null; then
   ok "require-builtin（JS 垫片已就位）"
 else
@@ -931,7 +1077,7 @@ if [ "$FAIL" -eq 0 ]; then
   echo "Ciallo～ (∠・ω< )⌒★ 全部通过！"
   echo ""
   echo "   默认工作区已固定在sdcard（~/storage/shared），网页版可直接读写手机存储,需要控制底层文件时请赋权root给浏览器与Termux"
-  echo "   注意：重新npm安装dsh后，需重跑本脚本恢复sharp兜底，启动包装器与工作区配置"
+  echo "   注意：重新npm安装dsh后，需重跑本脚本恢复sharp / LibreOfficeKit兜底、文件发布补丁、启动包装器与工作区配置"
   echo ""
   echo "   启动DSH服务请使用："
   echo "   dsh web"
