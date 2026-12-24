@@ -227,15 +227,14 @@ fi
 log 2 9 "安装基础工具与编译工具链: git curl cmake clang make python binutils pkg-config libandroid-spawn termux-tools ripgrep"
 run_monitored "安装编译工具链" pkg install -y git curl cmake clang make python binutils pkg-config libandroid-spawn termux-tools ripgrep
 
-echo "2. Node.js>=22.12（dsh依赖commander15的硬性要求）(˶ᵔ ᵕ ᵔ˶)"
+echo "2. Node.js（dsh 0.3.x 要求 24.22.3+ 或 26.13.1+；先检查最低 24）(˶ᵔ ᵕ ᵔ˶)"
 if ! command -v node >/dev/null 2>&1; then
   log "安装nodejs"
   run_monitored "安装nodejs" pkg install -y nodejs
 fi
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-NODE_MINOR="$(node -p 'process.versions.node.split(".")[1]')"
-if [ "$NODE_MAJOR" -lt 22 ] || { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 12 ]; }; then
-  echo "错误！T-T: dsh需要Node >= 22.12，当前是 $(node -v)。请先执行pkg upgrade -y && pkg install nodejs再重跑install.sh"
+if [ "$NODE_MAJOR" -lt 24 ]; then
+  echo "错误！T-T: dsh 0.3.x 需要 Node 24.22.3+ 或 26.13.1+，当前是 $(node -v)。请先执行pkg upgrade -y && pkg install nodejs再重跑install.sh"
   exit 1
 fi
 ok "Node $(node -v)"
@@ -364,6 +363,20 @@ ok "dsh 命令已就位: $(command -v dsh)"
 
 D="$PREFIX/lib/node_modules/@deepseek-ai/dsh"
 [ -d "$D" ] || { echo "错误: 安装完成后未找到 $D"; exit 1; }
+
+# DSH 0.3.x declares a Node engine range; Termux's packaged Node can lag behind it.
+DSH_NODE_RANGE="$(node -p "require('$D/package.json').engines?.node ?? ''" 2>/dev/null || true)"
+if [ -n "$DSH_NODE_RANGE" ]; then
+  DSH_NODE_SEMVER="$(npm root -g)/npm/node_modules/semver"
+  if [ ! -f "$DSH_NODE_SEMVER/package.json" ]; then
+    warn "未找到 npm 自带的 semver，跳过 dsh engines.node 校验"
+  elif node -e "const s=require(process.argv[1]); process.exit(s.satisfies(process.versions.node, process.argv[2], { includePrerelease: true }) ? 0 : 1)" "$DSH_NODE_SEMVER" "$DSH_NODE_RANGE"; then
+    ok "Node $(node -v) 满足 dsh engines.node（$DSH_NODE_RANGE）"
+  else
+    warn "Node $(node -v) 不满足 dsh engines.node（$DSH_NODE_RANGE）"
+    warn "dsh 仍可能启动，但这是不受支持的组合；请等 Termux 的 nodejs 升级后运行 pkg upgrade -y nodejs"
+  fi
+fi
 
 # ---- 5.5 link() > rename() 补丁（部分定制ROM全局禁用link()系统调用）---------
 # 症状：会话保存报EACCES: permission denied, link '...session.jsonl.zstd.tmp' >'...'
