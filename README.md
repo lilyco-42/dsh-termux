@@ -12,6 +12,18 @@
 
 One-command installer for [DeepSeek's `@deepseek-ai/dsh`](https://www.npmjs.com/package/@deepseek-ai/dsh) CLI on **Termux (Android)**, including the runtime patches needed to actually run it.
 
+## Project Snapshot · 项目速览
+
+| Item | Details |
+|---|---|
+| One-line intro | One-command installer and compatibility-patch set that makes DeepSeek Harness (`@deepseek-ai/dsh`) run on Termux/Android. |
+| 一句话简介 | 在 Termux/Android 上一键安装 DeepSeek Harness（`@deepseek-ai/dsh`），并附带 7 项 Android 兼容性运行时补丁。 |
+| Public evidence (2026-12-25) | **33★ · 5 forks · 6 releases · 3 external contributors** with 5 merged PRs from them (grig-teo ×3, HsiuChi ×1, bluesrain ×1) · MIT |
+| Screenshots / Demo | Logo and banner in `docs/`; verify with `dsh --version`, `dsh web`, and `dsh --profile headless "hello"` below. |
+| Role / 我的职责 | Creator and primary maintainer (`lilyco-42`): wrote `install.sh` and all 7 runtime patches, maintained documentation in English/Chinese/Russian, and handled releases (16 commits on the default branch per GitHub API). |
+| External feedback | Issues from outside users `shaplyd`, `asiitiot-blip`, and `clsddy` covering Node binary setup and Termux install failures — all closed. |
+| Install / use | See [Install](#install) or [中文安装](#安装); Android 11+ / Termux required. |
+
 ## Why this exists
 
 `npm install -g @deepseek-ai/dsh` installs but does not run on Termux. Seven
